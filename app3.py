@@ -279,43 +279,238 @@ elif page == "실시간 FDC":
     defaults = [c for c in ["RF reflect Power Max", "etch RF reflect power", "pre clean chemical flow rate"] if c in monitor_options]
     monitor = st.multiselect("FDC 감시 변수", monitor_options, default=defaults)
     limits = sensor_limits(train, monitor)
+        # FDC 재생 상태 초기화
+
     if "fdc_pos" not in st.session_state:
         st.session_state.fdc_pos = 0
+
+    if "fdc_play" not in st.session_state:
         st.session_state.fdc_play = False
+
+    if "fdc_hold_pos" not in st.session_state:
+        st.session_state.fdc_hold_pos = None
+
+
+    # 1초 단위 화면 갱신
 
     @st.fragment(run_every=1)
     def fdc():
-        a,b,c,d = st.columns(4)
-        if a.button("재생"):
-            st.session_state.fdc_play = True
-        if b.button("일시정지"):
-            st.session_state.fdc_play = False
-        if c.button("다음 Wafer"):
-            st.session_state.fdc_pos += 1
-        if d.button("초기화"):
-            st.session_state.fdc_pos = 0
-            st.session_state.fdc_play = False
-        i = min(st.session_state.fdc_pos, len(replay)-1)
-        row = replay.iloc[i]
-        st.progress((i+1)/len(replay))
-        st.write(f'LOT {row["LOT"]} | WF {row["WF"]} | {row["Time"]}')
-        a,b,c = st.columns(3)
-        a.metric("Interlock", row["Interlock"])
-        b.metric("VM Thickness (Å)", round(row["Depo_THK_VM"],2))
-        c.metric("VM Particle", round(row["Particle_VM"],2))
-        if row["Interlock"] == "HOLD":
-            st.error("HOLD: 후속 공정 전이 차단 검토")
-        else:
-            st.success("PASS: 예측상 정상")
-        st.dataframe(sensor_status(row, limits), width="stretch")
-        st.caption("Sensor CHECK는 Train 3σ 이탈 참고 알람으로, 제품 불량이나 장비 이상을 확정하지 않습니다.")
-        history = replay.iloc[max(0,i-49):i+1]
-        st.line_chart(history[["Depo_THK_VM"]])
-        st.line_chart(history[["Particle_VM"]])
-        st.dataframe(history[["LOT","WF","Interlock","Depo_THK_VM","Particle_VM","Total_y"]].tail(10), width="stretch")
-        if st.session_state.fdc_play and i<len(replay)-1:
-            st.session_state.fdc_pos = i+1
-        else:
-            st.session_state.fdc_play = False
-    fdc()
 
+        a, b, c, d = st.columns(4)
+
+        # 재생 및 HOLD 확인 후 재개
+
+        if a.button("재생 / 재개"):
+
+            if (
+                st.session_state.fdc_hold_pos
+                == st.session_state.fdc_pos
+            ):
+
+                st.session_state.fdc_pos = min(
+                    st.session_state.fdc_pos + 1,
+                    len(replay) - 1
+                )
+
+                st.session_state.fdc_hold_pos = None
+
+            st.session_state.fdc_play = True
+
+
+        # 수동 일시정지
+
+        if b.button("일시정지"):
+
+            st.session_state.fdc_play = False
+
+
+        # 다음 Wafer 수동 이동
+
+        if c.button("다음 Wafer"):
+
+            st.session_state.fdc_pos = min(
+                st.session_state.fdc_pos + 1,
+                len(replay) - 1
+            )
+
+            st.session_state.fdc_play = False
+
+            st.session_state.fdc_hold_pos = None
+
+
+        # 초기화
+
+        if d.button("초기화"):
+
+            st.session_state.fdc_pos = 0
+
+            st.session_state.fdc_play = False
+
+            st.session_state.fdc_hold_pos = None
+
+
+        # 현재 Wafer 정보
+
+        i = min(
+            st.session_state.fdc_pos,
+            len(replay) - 1
+        )
+
+        row = replay.iloc[i]
+
+
+        # 진행 상태 표시
+
+        st.progress(
+            (i + 1) / len(replay)
+        )
+
+        st.write(
+            f"진행 Wafer: {i + 1} / {len(replay)}"
+        )
+
+        st.write(
+            f'LOT {row["LOT"]} | '
+            f'WF {row["WF"]} | '
+            f'{row["Time"]}'
+        )
+
+
+        # 주요 예측값 표시
+
+        a, b, c = st.columns(3)
+
+        a.metric(
+            "Interlock",
+            row["Interlock"]
+        )
+
+        b.metric(
+            "VM Thickness (Å)",
+            round(row["Depo_THK_VM"], 2)
+        )
+
+        c.metric(
+            "VM Particle",
+            round(row["Particle_VM"], 2)
+        )
+
+
+        # HOLD 발생 시 자동 일시정지
+
+        if row["Interlock"] == "HOLD":
+
+            st.session_state.fdc_play = False
+
+            st.session_state.fdc_hold_pos = i
+
+            st.error(
+                "HOLD: 불량 예측 Wafer 감지"
+            )
+
+            st.warning(
+                "FDC 재생이 자동으로 일시정지되었습니다. "
+                "공정 조건과 센서 데이터를 확인한 후 "
+                "재생 / 재개 버튼을 눌러주세요."
+            )
+
+        else:
+
+            st.session_state.fdc_hold_pos = None
+
+            st.success(
+                "PASS: 예측상 정상"
+            )
+
+
+        # FDC 재생 상태 표시
+
+        if st.session_state.fdc_play:
+
+            st.info("FDC Monitoring: RUNNING")
+
+        else:
+
+            st.warning("FDC Monitoring: PAUSED")
+
+
+        # 센서별 이상 감지
+
+        st.subheader("Sensor Monitoring")
+
+        status = sensor_status(
+            row,
+            limits
+        )
+
+        st.dataframe(
+            status,
+            use_container_width=True
+        )
+
+
+        # 최근 50개 Wafer
+
+        history = replay.iloc[
+            max(0, i - 49):i + 1
+        ]
+
+
+        # Thickness Monitoring
+
+        st.subheader("Thickness Monitoring")
+
+        st.line_chart(
+            history[["Depo_THK_VM"]]
+        )
+
+
+        # Particle Monitoring
+
+        st.subheader("Particle Monitoring")
+
+        st.line_chart(
+            history[["Particle_VM"]]
+        )
+
+
+        # FDC 판정 이력
+
+        st.subheader("FDC 판정 이력")
+
+        st.dataframe(
+
+            history[[
+                "LOT",
+                "WF",
+                "Interlock",
+                "Depo_THK_VM",
+                "Particle_VM",
+                "Total_y"
+            ]].tail(10),
+
+            use_container_width=True
+
+        )
+
+
+        # PASS 상태에서만 다음 Wafer 자동 진행
+
+        if (
+
+            st.session_state.fdc_play
+
+            and row["Interlock"] == "PASS"
+
+            and i < len(replay) - 1
+
+        ):
+
+            st.session_state.fdc_pos = i + 1
+
+        else:
+
+            st.session_state.fdc_play = False
+
+
+    fdc()
