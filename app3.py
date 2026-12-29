@@ -24,8 +24,6 @@ from project3_service import (
     split_lots,
     default_specs,
     label_data,
-    label_summary,
-    precursor_summary,
     train_cls,
     train_reg,
     spec_table,
@@ -36,14 +34,12 @@ from project3_service import (
 )
 
 
-# ============================================================
-# 0. Streamlit 설정
-# ============================================================
+# ==================================================
+# 1. Streamlit 기본 설정
+# ==================================================
 
 st.set_page_config(
-
     page_title="PECVD VM & FDC",
-
     layout="wide"
 )
 
@@ -58,14 +54,9 @@ train_reg = st.cache_resource(
 )(train_reg)
 
 
-# ============================================================
-# 공통 함수
-# ============================================================
-
 def plot(fig):
 
     st.pyplot(fig)
-
     plt.close(fig)
 
 
@@ -93,9 +84,7 @@ def metrics(d, keys):
     ):
 
         col.metric(
-
             k,
-
             f"{d[k]:.3f}"
         )
 
@@ -147,7 +136,7 @@ def importance_plot(imp, label):
 
         figsize=(
             9,
-            max(2.4, 0.34 * len(imp) + 1)
+            max(2.4, .34 * len(imp) + 1)
         )
     )
 
@@ -168,7 +157,7 @@ def importance_plot(imp, label):
 
         color="gray",
 
-        linewidth=0.8
+        linewidth=.8
     )
 
     ax.set_xlabel(label)
@@ -181,9 +170,9 @@ def importance_plot(imp, label):
 st.title("PECVD Virtual Metrology & FDC")
 
 
-# ============================================================
-# 1. 데이터 불러오기
-# ============================================================
+# ==================================================
+# 2. 데이터 불러오기
+# ==================================================
 
 file = st.sidebar.file_uploader(
 
@@ -196,13 +185,17 @@ if file is not None:
 
     raw = pd.read_csv(file)
 
-elif os.path.exists("data/semi_process_data2.csv"):
+elif os.path.exists(
+    "data/semi_process_data2.csv"
+):
 
     raw = pd.read_csv(
         "data/semi_process_data2.csv"
     )
 
-elif os.path.exists("semi_process_data2.csv"):
+elif os.path.exists(
+    "semi_process_data2.csv"
+):
 
     raw = pd.read_csv(
         "semi_process_data2.csv"
@@ -217,7 +210,6 @@ else:
     st.stop()
 
 
-# 데이터 전처리 및 분할
 try:
 
     df = load_data(raw)
@@ -244,39 +236,75 @@ if min(
     st.stop()
 
 
-# ============================================================
-# 2. 기존 SPEC 고정 및 Labeling
-# ============================================================
+# ==================================================
+# 3. SPEC 설정
+# ==================================================
 
-specs = default_specs()
+specs = default_specs(train)
 
-l, u = specs["Depo_THK"]
+with st.sidebar.expander(
+    "SPEC 설정",
+    expanded=False
+):
 
-pu = specs["Particle"][1]
+    mode = st.radio(
 
+        "기준",
 
-with st.sidebar.expander("SPEC 설정"):
-
-    st.caption(
-        "기존 Labeling SPEC 고정 "
-        "(최초 Train 3σ 임시 기준)"
+        [
+            "Train 3σ (임시)",
+            "직접 입력"
+        ]
     )
 
-    st.write(
-        f"Depo THK LSL: {l:,.2f} Å"
-    )
+    if mode == "직접 입력":
 
-    st.write(
-        f"Depo THK USL: {u:,.2f} Å"
-    )
+        l = st.number_input(
 
-    st.write(
-        f"Particle USL: {pu:,.2f}"
-    )
+            "Depo LSL (Å)",
 
-    st.caption(
-        "기존 모델과 동일한 Label 기준을 유지합니다."
-    )
+            value=3800.
+        )
+
+        u = st.number_input(
+
+            "Depo USL (Å)",
+
+            value=4200.
+        )
+
+        pu = st.number_input(
+
+            "Particle USL",
+
+            min_value=0.,
+
+            value=round(
+                specs["Particle"][1],
+                2
+            )
+        )
+
+        if l >= u:
+
+            st.error(
+                "LSL은 USL보다 작아야 합니다."
+            )
+
+            st.stop()
+
+        specs = {
+
+            "Depo_THK": (l, u),
+
+            "Particle": (None, pu)
+        }
+
+    else:
+
+        st.caption(
+            "Train 평균±3σ는 임시 Label 기준입니다."
+        )
 
 
 df, train, val, test = [
@@ -291,17 +319,9 @@ df, train, val, test = [
     )
 ]
 
-parts = [
-
-    ("Train", train),
-
-    ("Validation", val),
-
-    ("Test", test)
-]
+# 학습 변수 자동 고정
 
 features = fixed_features(train)
-
 
 if not features:
 
@@ -312,40 +332,27 @@ if not features:
     st.stop()
 
 
-# ============================================================
-# 3. Sidebar 메뉴
-# ============================================================
+# ==================================================
+# 4. 분석 메뉴
+# ==================================================
 
 page = st.sidebar.radio(
 
     "분석 메뉴",
 
     [
-
         "데이터 검색",
-
-        "Labeling",
-
         "Histogram",
-
         "Line Chart",
-
         "상관관계",
-
         "SPEC / Cpk",
-
         "분류 모델",
-
         "회귀 모델",
-
         "유 / 불 확인",
-
         "Target 예측",
-
         "실시간 FDC"
     ]
 )
-
 
 target = (
 
@@ -399,9 +406,9 @@ def get_reg(t):
     )
 
 
-# ============================================================
-# 4. 데이터 검색
-# ============================================================
+# ==================================================
+# 5. 데이터 검색
+# ==================================================
 
 if page == "데이터 검색":
 
@@ -431,15 +438,41 @@ if page == "데이터 검색":
 
     st.dataframe(
 
-        label_summary(parts).round(2),
+        pd.DataFrame([
+
+            {
+
+                "구분": n,
+
+                "Wafer": len(x),
+
+                "LOT": x.LOT.nunique(),
+
+                "THK NG":
+                    int(x.Depo_THK_y.sum()),
+
+                "Particle NG":
+                    int(x.Particle_y.sum())
+            }
+
+            for n, x in [
+
+                ("Train", train),
+
+                ("Validation", val),
+
+                ("Test", test)
+            ]
+        ]),
 
         hide_index=True,
 
         width="stretch"
     )
 
-    # LOT 검색
-    q = st.text_input("LOT 검색")
+    q = st.text_input(
+        "LOT 검색"
+    )
 
     out = df[
 
@@ -453,7 +486,6 @@ if page == "데이터 검색":
         )
     ]
 
-    # Wafer 번호 검색
     wf = st.text_input(
         "Wafer 번호 (선택)"
     )
@@ -465,9 +497,10 @@ if page == "데이터 검색":
             errors="coerce"
         )
 
-        out = out[out.WF.eq(n)]
+        out = out[
+            out.WF.eq(n)
+        ]
 
-    # Chamber / Precursor 선택
     for c in CAT:
 
         selection = st.multiselect(
@@ -489,7 +522,11 @@ if page == "데이터 검색":
 
         "실제 판정",
 
-        ["전체", "OK", "NG"]
+        [
+            "전체",
+            "OK",
+            "NG"
+        ]
     )
 
     if state != "전체":
@@ -520,196 +557,9 @@ if page == "데이터 검색":
     )
 
 
-# ============================================================
-# 5. Labeling
-# ============================================================
-
-elif page == "Labeling":
-
-    st.subheader(
-        "품질 기준 및 실제 Label"
-    )
-
-    a, b, c = st.columns(3)
-
-    a.metric(
-        "THK LSL (Å)",
-        f"{l:,.2f}"
-    )
-
-    b.metric(
-        "THK USL (Å)",
-        f"{u:,.2f}"
-    )
-
-    c.metric(
-        "Particle USL",
-        f"{pu:,.2f}"
-    )
-
-    st.caption(
-
-        "Depo_THK = POST THK AVG - PRE THK AVG / "
-        "Particle = max(POST PC - PRE PC, 0)"
-    )
-
-    st.caption(
-
-        "THK: LOW < LSL, HIGH > USL. "
-        "Particle: NG > USL. "
-        "하나라도 NG면 Total_y=1. "
-        "이 기준은 임시 품질 규격입니다."
-    )
-
-    st.dataframe(
-
-        label_summary(parts).round(2),
-
-        hide_index=True,
-
-        width="stretch"
-    )
-
-    st.subheader(
-        "Precursor별 Label 분포"
-    )
-
-    st.dataframe(
-
-        precursor_summary(parts),
-
-        hide_index=True,
-
-        width="stretch"
-    )
-
-    st.caption(
-
-        "시간순 분할을 유지합니다. "
-        "특정 그룹의 검증 데이터가 없으면 "
-        "그 그룹의 성능은 평가할 수 없습니다."
-    )
-
-    choice = st.selectbox(
-
-        "구분",
-
-        [
-            "전체",
-            "Train",
-            "Validation",
-            "Test"
-        ]
-    )
-
-    out = (
-
-        df.copy()
-
-        if choice == "전체"
-
-        else dict(parts)[choice].copy()
-    )
-
-    kind = st.selectbox(
-
-        "Label 필터",
-
-        [
-
-            "전체",
-
-            "OK",
-
-            "NG",
-
-            "THK LOW",
-
-            "THK HIGH",
-
-            "Particle NG"
-        ]
-    )
-
-    if kind in ["OK", "NG"]:
-
-        out = out[
-
-            out.Total_y.eq(
-                int(kind == "NG")
-            )
-        ]
-
-    elif kind in ["THK LOW", "THK HIGH"]:
-
-        out = out[
-
-            out.THK_Label.eq(
-                kind.split()[-1]
-            )
-        ]
-
-    elif kind == "Particle NG":
-
-        out = out[
-            out.Particle_y.eq(1)
-        ]
-
-    cols = [
-
-        "LOT",
-
-        "WF",
-
-        "Precursor",
-
-        "PRE THK AVG",
-
-        "POST THK AVG",
-
-        "Depo_THK",
-
-        "PRE PC",
-
-        "POST PC",
-
-        "Particle",
-
-        "THK_Label",
-
-        "Particle_Label",
-
-        "Depo_THK_y",
-
-        "Particle_y",
-
-        "Total_y",
-
-        "Label"
-    ]
-
-    st.dataframe(
-
-        out[cols],
-
-        hide_index=True,
-
-        width="stretch"
-    )
-
-    csv_button(
-
-        "Labeling 결과 CSV",
-
-        out,
-
-        "labeled_data.csv"
-    )
-
-
-# ============================================================
+# ==================================================
 # 6. Histogram
-# ============================================================
+# ==================================================
 
 elif page == "Histogram":
 
@@ -773,7 +623,6 @@ elif page == "Histogram":
     )
 
     fig, ax = plt.subplots(
-
         figsize=(10, 4)
     )
 
@@ -791,9 +640,9 @@ elif page == "Histogram":
     plot(fig)
 
 
-# ============================================================
+# ==================================================
 # 7. Line Chart
-# ============================================================
+# ==================================================
 
 elif page == "Line Chart":
 
@@ -832,14 +681,11 @@ elif page == "Line Chart":
 
         ).rename(
 
-            columns={
-                "Value": col
-            }
+            columns={"Value": col}
 
         ).sort_values("Time")
 
     fig, ax = plt.subplots(
-
         figsize=(11, 4)
     )
 
@@ -849,7 +695,7 @@ elif page == "Line Chart":
 
         xy[col],
 
-        linewidth=0.8
+        linewidth=.8
     )
 
     for x in specs.get(col, ()):
@@ -865,7 +711,6 @@ elif page == "Line Chart":
                 linestyle="--"
             )
 
-    # Validation 시작 지점
     ax.axvline(
 
         val.Time.min(),
@@ -877,7 +722,6 @@ elif page == "Line Chart":
         label="Validation"
     )
 
-    # Test 시작 지점
     ax.axvline(
 
         test.Time.min(),
@@ -898,9 +742,9 @@ elif page == "Line Chart":
     plot(fig)
 
 
-# ============================================================
+# ==================================================
 # 8. 상관관계
-# ============================================================
+# ==================================================
 
 elif page == "상관관계":
 
@@ -920,7 +764,6 @@ elif page == "상관관계":
     corr = train[cols].corr()
 
     fig, ax = plt.subplots(
-
         figsize=(11, 8)
     )
 
@@ -966,8 +809,11 @@ elif page == "상관관계":
         st.dataframe(
 
             train.groupby(c)[target].agg(
-
-                ["count", "mean", "std"]
+                [
+                    "count",
+                    "mean",
+                    "std"
+                ]
             )
         )
 
@@ -977,24 +823,22 @@ elif page == "상관관계":
     )
 
 
-# ============================================================
+# ==================================================
 # 9. SPEC / Cpk
-# ============================================================
+# ==================================================
 
 elif page == "SPEC / Cpk":
 
     st.caption(
 
         "관리한계(3σ)와 제품 SPEC은 다릅니다. "
+
         "LSL/USL을 입력하세요."
     )
 
     edited = st.data_editor(
 
-        spec_table(
-            train,
-            specs
-        ),
+        spec_table(train, specs),
 
         disabled=[
 
@@ -1024,15 +868,15 @@ elif page == "SPEC / Cpk":
 
     st.caption(
 
-        "Cpk는 LOT 내 pooled σ, "
-        "Ppk는 전체 σ를 사용합니다. "
+        "Cpk는 LOT 내 pooled σ, Ppk는 전체 σ를 사용합니다. "
+
         "이 표의 SPEC 변경은 Cpk·Ppk에만 적용됩니다."
     )
 
 
-# ============================================================
+# ==================================================
 # 10. 분류 모델
-# ============================================================
+# ==================================================
 
 elif page == "분류 모델":
 
@@ -1044,36 +888,15 @@ elif page == "분류 모델":
 
             r = get_cls(target)
 
-        st.subheader("모델 비교")
+        # 모델 비교표: 핵심 지표만 표시
 
-        table = r["table"]
+        st.subheader(
+            "모델 비교"
+        )
 
-        main = table[
-
-            ~table.Model.isin([
-
-                "Dummy (기준)",
-
-                "RF4 (유량 제외)"
-            ])
-        ]
-
-        # 핵심 평가 지표만 표시
         st.dataframe(
 
-            main[[
-
-                "Model",
-
-                "그룹 최저 CV F1",
-
-                "CV F1",
-
-                "CV Recall",
-
-                "Validation F1"
-
-            ]].round(4),
+            r["table"].round(4),
 
             hide_index=True,
 
@@ -1082,13 +905,20 @@ elif page == "분류 모델":
 
         st.caption(
 
-            "모든 Fold, Validation, Test의 "
-            "분류 임계값은 0.50입니다."
+            "CV는 Train 내부 시간순 LOT 검증입니다. "
+
+            "AP는 희소 불량의 구분 능력, "
+
+            "F1은 정밀도·재현율의 균형을 평가합니다. "
+
+            "CV F1/Recall은 이전 Fold의 임계값"
+
+            "(첫 Fold 0.5)을 적용합니다."
         )
 
-        best = main[
+        best = r["table"][
 
-            main.Model == r["name"]
+            r["table"].Model == r["name"]
 
         ].iloc[0]
 
@@ -1099,65 +929,40 @@ elif page == "분류 모델":
 
         st.write(
 
-            f"선정 이유: 불량이 존재하는 Precursor별 "
-            f"CV F1 중 최저값이 "
-            f"{best['그룹 최저 CV F1']:.3f}로 가장 높습니다. "
-            f"동률이면 전체 CV F1, Recall, AP 순으로 비교합니다."
+            f"선정 이유: 후보 중 시간순 CV AP "
+
+            f"{best['CV AP']:.3f}를 우선 비교하여 선정했습니다. "
+
+            "동률이면 CV F1, Recall 순으로 비교합니다. "
+
+            "Dummy는 비교 기준입니다."
         )
 
         st.caption(
 
-            "한 Precursor에만 잘 맞는 모델을 "
-            "피하기 위한 기준입니다. "
-            "실제 NG가 없는 그룹의 F1은 "
-            "선정 기준에서 제외합니다."
+            f"최종 분류 임계값: {r['threshold']:.2f} "
+
+            "(Train 내부 검증의 F1 최대화) · "
+
+            f"Train 불량률 기반 가중치 1:{r['ratio']:.2f} "
+
+            "(KNN 제외)"
         )
 
-        st.caption(
+        # 선정 모델 최종 성능
 
-            f"Train 정상:NG 가중치 "
-            f"1:{r['ratio']:.2f} "
-            f"(KNN·Dummy 제외). "
-            f"Undersampling 없음."
+        st.subheader(
+            "최종 Test 성능"
         )
-
-        # 선정 모델 평가
-        st.subheader("선정 모델 검증")
-
-        st.dataframe(
-
-            r["performance"][[
-
-                "구분",
-
-                "Precision",
-
-                "Recall",
-
-                "F1"
-
-            ]].round(4),
-
-            hide_index=True,
-
-            width="stretch"
-        )
-
-        # 최종 Test
-        st.subheader("최종 Test 성능")
 
         metrics(
 
             r["test"],
 
             [
-
                 "Accuracy",
-
                 "Precision",
-
                 "Recall",
-
                 "F1"
             ]
         )
@@ -1189,32 +994,20 @@ elif page == "분류 모델":
         st.caption(
 
             f"Validation 실제 NG "
+
             f"{int(val[target + '_y'].sum())}장 / "
+
             f"Test 실제 NG "
-            f"{int(test[target + '_y'].sum())}장"
+
+            f"{int(test[target + '_y'].sum())}장. "
+
+            "Validation F1이 1이어도 시간순 검증 성능과 "
+
+            "불량 유형을 함께 봐야 합니다."
         )
 
-        # LOW / HIGH 검출 성능
-        st.subheader(
-            "불량 유형별 검출 성능"
-        )
+        # 핵심 영향 변수만 표시
 
-        st.dataframe(
-
-            r["types"].round(4),
-
-            hide_index=True,
-
-            width="stretch"
-        )
-
-        st.caption(
-
-            "실제 NG가 0장이면 "
-            "Recall은 계산하지 않습니다."
-        )
-
-        # Feature Importance
         st.subheader(
             "핵심 영향 변수"
         )
@@ -1226,54 +1019,7 @@ elif page == "분류 모델":
             "Validation AP decrease"
         )
 
-        # 상세 분석은 접어두기
-        with st.expander(
-            "Precursor별 검증 및 유량 의존성"
-        ):
-
-            st.dataframe(
-
-                r["groups"].round(4),
-
-                hide_index=True,
-
-                width="stretch"
-            )
-
-            st.caption(
-
-                "Precursor별 검출 및 오검출을 "
-                "별도로 확인합니다. "
-                "Wafer 0장은 미평가입니다."
-            )
-
-            st.dataframe(
-
-                table[
-
-                    table.Model.isin([
-
-                        "Dummy (기준)",
-
-                        "Tree (유량만)",
-
-                        "RF depth=4",
-
-                        "RF4 (유량 제외)"
-                    ])
-
-                ].round(4),
-
-                hide_index=True,
-
-                width="stretch"
-            )
-
-            st.caption(
-
-                "유량 제외 RF와 Dummy는 "
-                "비교용이며 최종 선정 후보가 아닙니다."
-            )
+        # 자세한 내용은 필요할 때만 펼쳐서 확인
 
         with st.expander(
             "시간순 검증 및 학습 변수 상세"
@@ -1288,29 +1034,20 @@ elif page == "분류 모델":
                 width="stretch"
             )
 
-            if r["skipped"]:
-
-                st.warning(
-
-                    f"학습 클래스 부족으로 제외된 Fold: "
-                    f"{r['skipped']}개"
-                )
-
-            st.caption(
-
-                "미학습 Precursor는 해당 Fold 학습에 "
-                "없었던 전구체의 검증 Wafer 수입니다."
-            )
-
             st.write(
 
-                ", ".join(r["features"])
+                ", ".join(
+                    r["features"]
+                )
             )
 
             st.caption(
 
-                "PRE·POST 계측, ID, Chuck Edge temp는 "
-                "학습 입력에서 제외했습니다."
+                "PRE 계측, POST 계측, ID 및 상수 변수는 "
+
+                "기본 입력에서 제외됩니다. "
+
+                "유량 단일 Tree는 비교 후보입니다."
             )
 
     except ValueError as e:
@@ -1318,9 +1055,9 @@ elif page == "분류 모델":
         st.error(str(e))
 
 
-# ============================================================
+# ==================================================
 # 11. 회귀 모델
-# ============================================================
+# ==================================================
 
 elif page == "회귀 모델":
 
@@ -1332,7 +1069,9 @@ elif page == "회귀 모델":
 
             r = get_reg(target)
 
-        st.subheader("모델 비교")
+        st.subheader(
+            "모델 비교"
+        )
 
         st.dataframe(
 
@@ -1350,35 +1089,40 @@ elif page == "회귀 모델":
 
         st.write(
 
-            f"선정 이유: 미래 LOT 예측 오차를 평가한 "
+            "선정 이유: 미래 LOT 예측 오차를 평가한 "
+
             f"시간순 CV RMSE "
+
             f"{r['table'].iloc[0]['CV RMSE']:.2f}가 "
-            f"가장 작습니다."
+
+            "가장 작습니다."
         )
 
         st.caption(
 
-            "RMSE·MAE는 작을수록, "
-            "R²는 클수록 좋습니다."
+            "RMSE·MAE는 작을수록, R²는 클수록 좋습니다."
         )
 
-        # Test 성능
-        st.subheader("최종 Test 성능")
+        st.subheader(
+            "최종 Test 성능"
+        )
 
         metrics(
 
             r["test"],
 
-            ["MAE", "RMSE", "R2"]
+            [
+                "MAE",
+                "RMSE",
+                "R2"
+            ]
         )
 
         a, b = st.columns(2)
 
-        # 실제값 / 예측값 비교
         with a:
 
             fig, ax = plt.subplots(
-
                 figsize=(5, 4)
             )
 
@@ -1394,7 +1138,7 @@ elif page == "회귀 모델":
 
                 s=12,
 
-                alpha=0.5
+                alpha=.5
             )
 
             lo = min(
@@ -1427,11 +1171,9 @@ elif page == "회귀 모델":
 
             plot(fig)
 
-        # 잔차 그래프
         with b:
 
             fig, ax = plt.subplots(
-
                 figsize=(5, 4)
             )
 
@@ -1443,7 +1185,7 @@ elif page == "회귀 모델":
 
                 s=12,
 
-                alpha=0.5
+                alpha=.5
             )
 
             ax.axhline(
@@ -1466,7 +1208,6 @@ elif page == "회귀 모델":
 
             plot(fig)
 
-        # Feature Importance
         st.subheader(
             "핵심 영향 변수"
         )
@@ -1479,30 +1220,12 @@ elif page == "회귀 모델":
         )
 
         with st.expander(
-            "시간순 검증 및 Precursor별 성능"
+            "시간순 검증 상세"
         ):
 
             st.dataframe(
 
-                r["performance"].round(4),
-
-                hide_index=True,
-
-                width="stretch"
-            )
-
-            st.dataframe(
-
                 r["folds"].round(4),
-
-                hide_index=True,
-
-                width="stretch"
-            )
-
-            st.dataframe(
-
-                r["groups"].round(4),
 
                 hide_index=True,
 
@@ -1514,9 +1237,9 @@ elif page == "회귀 모델":
         st.error(str(e))
 
 
-# ============================================================
-# 12. 통합 예측용 모델 준비
-# ============================================================
+# ==================================================
+# 12. 통합 예측 모델 준비
+# ==================================================
 
 if page in [
 
@@ -1554,9 +1277,9 @@ if page in [
         st.stop()
 
 
-# ============================================================
+# ==================================================
 # 13. 유 / 불 확인
-# ============================================================
+# ==================================================
 
 if page == "유 / 불 확인":
 
@@ -1566,22 +1289,11 @@ if page == "유 / 불 확인":
 
             test[
 
-                [
+                ["LOT", "WF", "Time"]
 
-                    "LOT",
+                + TARGETS
 
-                    "WF",
-
-                    "Time",
-
-                    "Precursor"
-
-                ] + TARGETS + [
-
-                    "Label",
-
-                    "Total_y"
-                ]
+                + ["Total_y"]
             ],
 
             predict_all(
@@ -1626,8 +1338,10 @@ if page == "유 / 불 확인":
         "실제 NG 미검출",
 
         int(
+
             (
                 (y == 1)
+
                 & (p == 0)
             ).sum()
         )
@@ -1637,34 +1351,32 @@ if page == "유 / 불 확인":
 
         {
 
-            "Accuracy": accuracy_score(
-                y, p
-            ),
+            "Accuracy":
+                accuracy_score(y, p),
 
-            "Precision": precision_score(
-                y, p,
-                zero_division=0
-            ),
+            "Precision":
+                precision_score(
+                    y, p,
+                    zero_division=0
+                ),
 
-            "Recall": recall_score(
-                y, p,
-                zero_division=0
-            ),
+            "Recall":
+                recall_score(
+                    y, p,
+                    zero_division=0
+                ),
 
-            "F1": f1_score(
-                y, p,
-                zero_division=0
-            )
+            "F1":
+                f1_score(
+                    y, p,
+                    zero_division=0
+                )
         },
 
         [
-
             "Accuracy",
-
             "Precision",
-
             "Recall",
-
             "F1"
         ]
     )
@@ -1681,7 +1393,9 @@ if page == "유 / 불 확인":
     st.caption(
 
         "THK 또는 Particle의 분류 NG, "
+
         "혹은 예상 Target SPEC 이탈 중 "
+
         "하나라도 발생하면 HOLD입니다."
     )
 
@@ -1690,15 +1404,10 @@ if page == "유 / 불 확인":
         "결과",
 
         [
-
             "전체",
-
             "PASS",
-
             "HOLD",
-
             "미검출",
-
             "오검출"
         ]
     )
@@ -1706,7 +1415,6 @@ if page == "유 / 불 확인":
     if choice in ["PASS", "HOLD"]:
 
         result = result[
-
             result.Interlock.eq(choice)
         ]
 
@@ -1714,14 +1422,18 @@ if page == "유 / 불 확인":
 
         result = result[
 
-            (y == 1) & (p == 0)
+            (y == 1)
+
+            & (p == 0)
         ]
 
     elif choice == "오검출":
 
         result = result[
 
-            (y == 0) & (p == 1)
+            (y == 0)
+
+            & (p == 1)
         ]
 
     cols = [
@@ -1732,8 +1444,6 @@ if page == "유 / 불 확인":
 
         "Time",
 
-        "Precursor",
-
         "Depo_THK",
 
         "Particle",
@@ -1741,8 +1451,6 @@ if page == "유 / 불 확인":
         "Depo_THK_VM",
 
         "Particle_VM",
-
-        "Label",
 
         "Total_y",
 
@@ -1770,9 +1478,9 @@ if page == "유 / 불 확인":
     )
 
 
-# ============================================================
+# ==================================================
 # 14. Target 예측
-# ============================================================
+# ==================================================
 
 elif page == "Target 예측":
 
@@ -1809,6 +1517,7 @@ elif page == "Target 예측":
                     )
 
         submit = st.form_submit_button(
+
             "예측"
         )
 
@@ -1869,33 +1578,36 @@ elif page == "Target 예측":
 
                     "Target": t,
 
-                    "분류": (
+                    "분류":
 
                         "NG"
 
                         if out[t + "_Class"]
 
-                        else "OK"
-                    ),
+                        else "OK",
 
-                    "NG 점수": out[t + "_score"],
+                    "NG 점수":
+                        out[t + "_score"],
 
-                    "임계값": classifiers[t]["threshold"],
+                    "임계값":
+                        classifiers[t]["threshold"],
 
-                    "VM": out[t + "_VM"],
+                    "VM":
+                        out[t + "_VM"],
 
-                    "LSL": specs[t][0],
+                    "LSL":
+                        specs[t][0],
 
-                    "USL": specs[t][1],
+                    "USL":
+                        specs[t][1],
 
-                    "VM 판정": (
+                    "VM 판정":
 
                         "NG"
 
                         if out[t + "_VM_NG"]
 
                         else "OK"
-                    )
                 }
 
                 for t in TARGETS
@@ -1908,23 +1620,24 @@ elif page == "Target 예측":
         st.caption(
 
             "NG 점수는 클래스 가중치 모델의 원점수이며 "
+
             "보정된 불량 확률이 아닙니다."
         )
 
 
-# ============================================================
+# ==================================================
 # 15. 실시간 FDC
-# ============================================================
+# ==================================================
 
 elif page == "실시간 FDC":
 
     st.caption(
 
         "실제 장비 제어가 아닌 Test Wafer 시간순 재생. "
+
         "HOLD에서 자동으로 일시정지합니다."
     )
 
-    # Test 데이터 시간순 재생
     replay = pd.concat(
 
         [
@@ -1956,7 +1669,6 @@ elif page == "실시간 FDC":
 
     ).reset_index(drop=True)
 
-    # 변동이 있는 센서만 감시 대상
     options = [
 
         c for c in NUM
@@ -1979,7 +1691,6 @@ elif page == "실시간 FDC":
                 "etch RF reflect power",
 
                 "pre clean chemical flow rate"
-
             ]
 
             if c in options
@@ -1993,10 +1704,9 @@ elif page == "실시간 FDC":
         monitor
     )
 
-    # 데이터 변경 시 FDC 초기화
     key = (
 
-        "original_spec_v6",
+        "hold_only_v4",
 
         tuple(specs.items()),
 
@@ -2022,14 +1732,16 @@ elif page == "실시간 FDC":
 
         st.session_state.fdc_hold = None
 
-    # 1초 단위 재생
-    @st.fragment(run_every=1)
 
+    # ==============================================
+    # FDC 자동 재생
+    # ==============================================
+
+    @st.fragment(run_every=1)
     def fdc():
 
         a, b, c, d = st.columns(4)
 
-        # 재생 / 재개
         if a.button("재생 / 재개"):
 
             if (
@@ -2050,12 +1762,10 @@ elif page == "실시간 FDC":
 
             st.session_state.fdc_play = True
 
-        # 일시정지
         if b.button("일시정지"):
 
             st.session_state.fdc_play = False
 
-        # 다음 Wafer
         if c.button("다음 Wafer"):
 
             st.session_state.fdc_pos = min(
@@ -2069,7 +1779,6 @@ elif page == "실시간 FDC":
 
             st.session_state.fdc_hold = None
 
-        # 초기화
         if d.button("초기화"):
 
             st.session_state.fdc_pos = 0
@@ -2078,7 +1787,6 @@ elif page == "실시간 FDC":
 
             st.session_state.fdc_hold = None
 
-        # 현재 Wafer
         i = st.session_state.fdc_pos
 
         row = replay.iloc[i]
@@ -2090,9 +1798,11 @@ elif page == "실시간 FDC":
 
         st.write(
 
-            f"Wafer {i + 1} / {len(replay)}"
-            f"  |  LOT {row['LOT']}"
-            f"  |  WF {row['WF']}"
+            f"Wafer {i + 1} / {len(replay)}  |  "
+
+            f"LOT {row['LOT']}  |  "
+
+            f"WF {row['WF']}"
         )
 
         a, b, c = st.columns(3)
@@ -2118,7 +1828,11 @@ elif page == "실시간 FDC":
             f"{row['Particle_VM']:.2f}"
         )
 
-        # HOLD 발생 시 자동 일시정지
+
+        # ==========================================
+        # PASS / HOLD 판정
+        # ==========================================
+
         if row["Interlock"] == "HOLD":
 
             st.session_state.fdc_play = False
@@ -2134,7 +1848,9 @@ elif page == "실시간 FDC":
 
             st.session_state.fdc_hold = None
 
-            st.success("PASS")
+            st.success(
+                "PASS"
+            )
 
         if i == len(replay) - 1:
 
@@ -2142,7 +1858,9 @@ elif page == "실시간 FDC":
 
         st.write(
 
-            "FDC: " + (
+            "FDC: "
+
+            + (
 
                 "RUNNING"
 
@@ -2152,8 +1870,14 @@ elif page == "실시간 FDC":
             )
         )
 
-        # 분류 / 회귀 판정 상세
-        st.subheader("판정 상세")
+
+        # ==========================================
+        # 판정 상세
+        # ==========================================
+
+        st.subheader(
+            "판정 상세"
+        )
 
         st.dataframe(
 
@@ -2163,33 +1887,36 @@ elif page == "실시간 FDC":
 
                     "Target": t,
 
-                    "분류": (
+                    "분류":
 
                         "NG"
 
                         if row[t + "_Class"]
 
-                        else "OK"
-                    ),
+                        else "OK",
 
-                    "NG 점수": row[t + "_score"],
+                    "NG 점수":
+                        row[t + "_score"],
 
-                    "임계값": classifiers[t]["threshold"],
+                    "임계값":
+                        classifiers[t]["threshold"],
 
-                    "VM": row[t + "_VM"],
+                    "VM":
+                        row[t + "_VM"],
 
-                    "LSL": specs[t][0],
+                    "LSL":
+                        specs[t][0],
 
-                    "USL": specs[t][1],
+                    "USL":
+                        specs[t][1],
 
-                    "VM 판정": (
+                    "VM 판정":
 
                         "NG"
 
                         if row[t + "_VM_NG"]
 
                         else "OK"
-                    )
                 }
 
                 for t in TARGETS
@@ -2201,7 +1928,11 @@ elif page == "실시간 FDC":
             width="stretch"
         )
 
-        # 센서 감시
+
+        # ==========================================
+        # Sensor Monitoring
+        # ==========================================
+
         st.subheader(
             "Sensor Monitoring"
         )
@@ -2224,10 +1955,10 @@ elif page == "실시간 FDC":
         st.caption(
 
             "Sensor CHECK는 3σ 관리한계 이탈 참고이며, "
+
             "HOLD 조건과는 별개입니다."
         )
 
-        # 최근 50장 예측값 표시
         history = replay.iloc[
 
             max(0, i - 49):i + 1
@@ -2257,19 +1988,24 @@ elif page == "실시간 FDC":
                 history["Particle_VM"]
             )
 
-        # HOLD 발생 이력
+
+        # ==========================================
+        # HOLD 발생 누적 이력
+        # ==========================================
+
         st.subheader(
             "HOLD 발생 이력"
         )
 
-        visited = replay.iloc[:i + 1]
+        visited = replay.iloc[
+            :i + 1
+        ]
 
         log = visited.loc[
 
             visited.Interlock.eq("HOLD"),
 
             [
-
                 "LOT",
 
                 "WF",
@@ -2311,7 +2047,11 @@ elif page == "실시간 FDC":
             "hold_log.csv"
         )
 
+
+        # ==========================================
         # 다음 Wafer 자동 재생
+        # ==========================================
+
         if (
 
             st.session_state.fdc_play
