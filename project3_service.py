@@ -1,22 +1,40 @@
 # -*- coding: utf-8 -*-
+
 import numpy as np
 import pandas as pd
 
 from sklearn.compose import ColumnTransformer
+from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.pipeline import Pipeline
 from sklearn.impute import SimpleImputer
 from sklearn.preprocessing import StandardScaler, OneHotEncoder
-from sklearn.linear_model import LogisticRegression, LinearRegression, Ridge, Lasso, ElasticNet
+
+from sklearn.linear_model import (
+    LogisticRegression,
+    LinearRegression,
+    Ridge,
+    Lasso,
+    ElasticNet
+)
+
 from sklearn.neighbors import KNeighborsClassifier
-from sklearn.dummy import DummyClassifier
 from sklearn.tree import DecisionTreeClassifier
-from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
-from sklearn.model_selection import TimeSeriesSplit
+from sklearn.ensemble import (
+    RandomForestClassifier,
+    RandomForestRegressor
+)
+
+from sklearn.model_selection import StratifiedGroupKFold
 from sklearn.inspection import permutation_importance
+
 from sklearn.metrics import (
-    accuracy_score, precision_score, recall_score, f1_score,
-    average_precision_score, confusion_matrix,
-    mean_absolute_error, mean_squared_error, r2_score
+    accuracy_score,
+    precision_score,
+    recall_score,
+    f1_score,
+    mean_absolute_error,
+    mean_squared_error,
+    r2_score
 )
 
 try:
@@ -33,12 +51,15 @@ except ImportError:
 
 
 # ==================================================
-# 기본 변수 설정
+# 1. 기본 설정
 # ==================================================
 
 TARGETS = ["Depo_THK", "Particle"]
 
-CAT = ["Chamber", "Precursor"]
+CAT = [
+    "Chamber",
+    "Precursor"
+]
 
 NUM = [
     "SiO2 Under SiN depo THK",
@@ -57,26 +78,42 @@ NUM = [
     "PRE THK AVG"
 ]
 
-POST = ["POST THK AVG", "POST PC", "EDGE CENTER"]
-KEYS = ["LOT", "WF", "TKIN time"]
-PRE = ["PRE PC", "PRE THK AVG"]
-FLOW = "pre clean chemical flow rate"
+POST = [
+    "POST THK AVG",
+    "POST PC",
+    "EDGE CENTER"
+]
+
+KEYS = [
+    "LOT",
+    "WF",
+    "TKIN time"
+]
+
+PRE = [
+    "PRE PC",
+    "PRE THK AVG"
+]
 
 SEED = 42
+THRESHOLD = 0.5
 
-GRID = np.array([
-    .01, .02, .05, .1, .2, .3, .4, .5,
-    .6, .7, .8, .9, .95, .98, .99, 1.0
-])
+TIME_RATIO = "Recipe time ratio"
+
+# 기존 SPEC 유지
+THK_LSL = 3300.316154437136
+THK_USL = 4663.433178896197
+PARTICLE_USL = 445.881129063231
 
 
 # ==================================================
-# 1. 데이터 전처리
+# 2. 데이터 전처리
 # ==================================================
 
 def load_data(raw):
 
     d = raw.copy()
+
     d.columns = d.columns.str.strip()
 
     missing = [
@@ -89,15 +126,19 @@ def load_data(raw):
             "필수 컬럼 누락: " + ", ".join(missing)
         )
 
+    for c in CAT:
+
+        d[c] = d[c].map(
+            lambda v: str(v).strip()
+            if pd.notna(v) else np.nan
+        ).replace("", np.nan)
+
     for c in ["WF", "TKIN time"] + NUM + POST:
 
         d[c] = pd.to_numeric(
             d[c],
             errors="coerce"
-        ).replace(
-            [np.inf, -np.inf],
-            np.nan
-        )
+        ).replace([np.inf, -np.inf], np.nan)
 
     d = d.dropna(
         subset=KEYS + [
@@ -108,130 +149,65 @@ def load_data(raw):
         ]
     ).copy()
 
+    if d.duplicated(["LOT", "WF"]).any():
+
+        raise ValueError(
+            "중복 LOT / WF가 있습니다."
+        )
+
+    # 실제 증착 두께
     d["Depo_THK"] = (
         d["POST THK AVG"] - d["PRE THK AVG"]
     )
 
+    # 실제 Particle 증가량
     d["Particle_raw"] = (
         d["POST PC"] - d["PRE PC"]
     )
 
     d["Particle"] = d["Particle_raw"].clip(lower=0)
 
+    # Excel 날짜 형식 변환
     d["Time"] = pd.to_datetime(
         d["TKIN time"],
         unit="D",
         origin="1899-12-30"
     ).dt.round("s")
 
-    return d.sort_values(
+    d = d.sort_values(
         ["Time", "LOT", "WF"]
     ).reset_index(drop=True)
 
+    return d
 
-# 고정 학습 변수
-# PRE 계측, POST 계측, Target, ID, 상수 변수 제외
 
-def fixed_features(train):
+# ==================================================
+# 3. 학습 Feature 선정
+# ==================================================
 
-    return [
+def fixed_features(d):
+
+    # POST 계측값, PRE 계측값, Wafer 식별 정보,
+    # Target 및 실제 불량 판정값 제외
+    excluded = PRE + ["Chuck Edge temp"]
+
+    features = [
         c for c in NUM + CAT
-        if c not in PRE
-        and train[c].nunique() > 1
+        if c not in excluded
     ]
 
-
-# ==================================================
-# 2. LOT 단위 시간순 분할
-# ==================================================
-
-def split_lots(d):
-
-    lots = (
-        d.groupby("LOT")["Time"]
-        .min()
-        .sort_values()
-        .index.tolist()
-    )
-
-    a = int(len(lots) * .6)
-    b = int(len(lots) * .8)
-
-    return tuple(
-        d[d["LOT"].isin(x)].copy()
-        for x in (
-            lots[:a],
-            lots[a:b],
-            lots[b:]
-        )
-    )
-
-
-def lot_folds(tr):
-
-    lots = (
-        tr.groupby("LOT")["Time"]
-        .min()
-        .sort_values()
-        .index.tolist()
-    )
-
-    if len(lots) < 8:
-
-        raise ValueError(
-            "시간순 교차검증에 최소 8개 Train LOT가 필요합니다."
-        )
-
-    return [
-
-        (
-            k,
-
-            tr[
-                tr["LOT"].isin(
-                    [lots[i] for i in a]
-                )
-            ],
-
-            tr[
-                tr["LOT"].isin(
-                    [lots[i] for i in b]
-                )
-            ]
-        )
-
-        for k, (a, b) in enumerate(
-            TimeSeriesSplit(n_splits=3).split(lots),
-            1
-        )
-    ]
+    return features
 
 
 # ==================================================
-# 3. SPEC 및 Label 설정
+# 4. SPEC 및 Labeling
 # ==================================================
 
-def default_specs(tr):
-
-    m = tr["Depo_THK"].mean()
-    s = tr["Depo_THK"].std()
+def default_specs():
 
     return {
-
-        "Depo_THK": (
-            float(m - 3 * s),
-            float(m + 3 * s)
-        ),
-
-        "Particle": (
-
-            None,
-
-            float(
-                tr["Particle"].mean()
-                + 3 * tr["Particle"].std()
-            )
-        )
+        "Depo_THK": (THK_LSL, THK_USL),
+        "Particle": (None, PARTICLE_USL)
     }
 
 
@@ -241,23 +217,22 @@ def is_ng(values, spec):
 
     v = np.asarray(values)
 
-    return (
+    high_ng = v > hi
 
-        (v > hi)
+    low_ng = (
+        v < lo
+        if lo is not None else False
+    )
 
-        | (
-            (v < lo)
-            if lo is not None
-            else False
-        )
-
-    ).astype(int)
+    return (high_ng | low_ng).astype(int)
 
 
 def label_data(d, specs):
 
     d = d.copy()
 
+    # 정상 = 0
+    # 불량 = 1
     for t in TARGETS:
 
         d[t + "_y"] = is_ng(
@@ -265,43 +240,48 @@ def label_data(d, specs):
             specs[t]
         )
 
+    lo, hi = specs["Depo_THK"]
+
+    d["THK_Label"] = np.select(
+        [
+            d["Depo_THK"] < lo,
+            d["Depo_THK"] > hi
+        ],
+        [
+            "LOW",
+            "HIGH"
+        ],
+        default="OK"
+    )
+
+    # 두께 또는 Particle 불량이면 통합 불량
     d["Total_y"] = d[
-        [t + "_y" for t in TARGETS]
+        ["Depo_THK_y", "Particle_y"]
     ].max(axis=1)
 
     return d
 
 
 # ==================================================
-# 4. 평가 지표
+# 5. 모델 평가 지표
 # ==================================================
 
-def cls_scores(y, p, score):
+def cls_scores(y, p):
 
     return {
+        "Accuracy": accuracy_score(y, p),
 
-        "Accuracy":
-            accuracy_score(y, p),
+        "Precision": precision_score(
+            y, p, zero_division=0
+        ),
 
-        "Precision":
-            precision_score(
-                y, p, zero_division=0
-            ),
+        "Recall": recall_score(
+            y, p, zero_division=0
+        ),
 
-        "Recall":
-            recall_score(
-                y, p, zero_division=0
-            ),
-
-        "F1":
-            f1_score(
-                y, p, zero_division=0
-            ),
-
-        "AP":
-            average_precision_score(y, score)
-            if len(np.unique(y)) == 2
-            else np.nan
+        "F1": f1_score(
+            y, p, zero_division=0
+        )
     }
 
 
@@ -309,107 +289,157 @@ def reg_scores(y, p):
 
     return {
 
-        "MAE":
-            mean_absolute_error(y, p),
+        "MAE": mean_absolute_error(y, p),
 
-        "RMSE":
-            np.sqrt(
-                mean_squared_error(y, p)
-            ),
+        "RMSE": np.sqrt(
+            mean_squared_error(y, p)
+        ),
 
-        "R2":
-            r2_score(y, p)
+        "R2": r2_score(y, p)
+
     }
 
 
 # ==================================================
-# 5. 전처리 Pipeline
+# 6. 공정 시간 보정
 # ==================================================
 
-def pipe(model, cols):
+class RecipeTimeRatio(BaseEstimator, TransformerMixin):
 
-    num = [
-        c for c in cols
-        if c in NUM
-    ]
+    def fit(self, X, y=None):
 
-    cat = [
-        c for c in cols
-        if c in CAT
-    ]
+        # 학습 데이터에서만 전구체별
+        # 대표 공정 시간 계산
+        self.nominal_ = X.groupby(
+            "Precursor"
+        )["Main process time"].median()
 
-    pre = ColumnTransformer([
+        return self
+
+    def transform(self, X):
+
+        X = X.copy()
+
+        nominal = X["Precursor"].map(
+            self.nominal_
+        )
+
+        X[TIME_RATIO] = (
+            X["Main process time"]
+            / nominal.where(nominal > 0)
+        )
+
+        return X
+
+
+# ==================================================
+# 7. 전처리 Pipeline
+# ==================================================
+
+def pipe(model, cols, recipe=False):
+
+    num = [c for c in cols if c in NUM]
+    cat = [c for c in cols if c in CAT]
+
+    steps = []
+
+    if recipe and all(
+        c in cols
+        for c in ["Precursor", "Main process time"]
+    ):
+
+        steps.append(
+            ("recipe", RecipeTimeRatio())
+        )
+
+        num.append(TIME_RATIO)
+
+    # 정규화가 필요한 모델에만 적용
+    scale = isinstance(
+        model,
+        (
+            LogisticRegression,
+            KNeighborsClassifier,
+            LinearRegression,
+            Ridge,
+            Lasso,
+            ElasticNet
+        )
+    )
+
+    numeric_pipeline = Pipeline([
 
         (
-            "num",
-
-            Pipeline([
-
-                (
-                    "fill",
-                    SimpleImputer(strategy="median")
-                ),
-
-                (
-                    "scale",
-                    StandardScaler()
-                )
-            ]),
-
-            num
+            "fill",
+            SimpleImputer(strategy="median")
         ),
 
         (
-            "cat",
-
-            Pipeline([
-
-                (
-                    "fill",
-                    SimpleImputer(
-                        strategy="most_frequent"
-                    )
-                ),
-
-                (
-                    "encode",
-                    OneHotEncoder(
-                        handle_unknown="ignore",
-                        sparse_output=False
-                    )
-                )
-            ]),
-
-            cat
+            "scale",
+            StandardScaler()
+            if scale else "passthrough"
         )
+
     ])
 
-    return Pipeline([
+    categorical_pipeline = Pipeline([
 
-        ("preprocess", pre),
+        (
+            "fill",
+            SimpleImputer(
+                strategy="most_frequent"
+            )
+        ),
 
-        ("model", model)
+        (
+            "encode",
+            OneHotEncoder(
+                handle_unknown="ignore",
+                sparse_output=False
+            )
+        )
+
     ])
 
+    pre = ColumnTransformer([
 
-def reg_predict(model, X, t):
+        ("num", numeric_pipeline, num),
 
-    p = model.predict(X)
+        ("cat", categorical_pipeline, cat)
 
-    return (
-        np.maximum(p, 0)
-        if t == "Particle"
-        else p
+    ])
+
+    return Pipeline(
+
+        steps + [
+
+            ("preprocess", pre),
+
+            ("model", model)
+
+        ]
+
     )
 
 
+def reg_predict(model, X, target):
+
+    p = model.predict(X)
+
+    if target == "Particle":
+
+        p = np.maximum(p, 0)
+
+    return p
+
+
 # ==================================================
-# 6. 분류 모델 설정
+# 8. 분류 모델 설정
 # ==================================================
 
-def cls_models(a, t):
+def cls_models(a, target):
 
-    y = a[t + "_y"]
+    y = a[target + "_y"]
 
     ng = int(y.sum())
     ok = int((y == 0).sum())
@@ -417,411 +447,421 @@ def cls_models(a, t):
     if not ng or not ok:
 
         raise ValueError(
-            t + ": 학습에 정상/불량 데이터가 모두 필요합니다."
+            target + ": 정상/불량 데이터가 모두 필요합니다."
         )
 
-    # 정상 / 불량 비율에 따른 자동 가중치
-    # 1:1 Undersampling 사용하지 않음
+    # 정상/불량 데이터 불균형 반영
+    # 과도한 불량 가중치를 방지하기 위해 제곱근 적용
+    ratio = np.sqrt(ok / ng)
 
-    ratio = ok / ng
-
-    w = {
-        0: 1.,
-        1: ratio
+    weight = {
+        0: 1.0,
+        1: float(ratio)
     }
 
-    leaf = int(
-        np.clip(
-            np.ceil(min(ok, ng) * .1),
-            5,
-            30
-        )
-    )
-
     rf = dict(
-
-        n_estimators=100,
-
-        min_samples_leaf=leaf,
-
-        min_samples_split=2 * leaf,
-
-        max_features="sqrt",
-
-        max_samples=.8,
-
-        class_weight=w,
-
+        n_estimators=150,
+        min_samples_leaf=3,
+        min_samples_split=6,
+        max_features=0.8,
+        class_weight=weight,
         random_state=SEED,
-
         n_jobs=2
     )
 
     models = {
 
-        "Dummy (기준)":
+        "Logistic": LogisticRegression(
+            max_iter=2000,
+            C=0.5,
+            class_weight=weight
+        ),
 
-            DummyClassifier(
-                strategy="prior"
-            ),
+        "KNN (k=5)": KNeighborsClassifier(
+            n_neighbors=min(5, len(a)),
+            weights="distance"
+        ),
 
-        "Tree (유량만)":
+        "Decision Tree": DecisionTreeClassifier(
+            max_depth=4,
+            min_samples_leaf=5,
+            class_weight=weight,
+            random_state=SEED
+        ),
 
-            DecisionTreeClassifier(
-                max_depth=2,
-                min_samples_leaf=5,
-                class_weight=w,
-                random_state=SEED
-            ),
+        "RF depth=2": RandomForestClassifier(
+            max_depth=2,
+            **rf
+        ),
 
-        "Decision Tree":
+        "RF depth=4": RandomForestClassifier(
+            max_depth=4,
+            **rf
+        ),
 
-            DecisionTreeClassifier(
-                max_depth=2,
-                min_samples_leaf=leaf,
-                class_weight=w,
-                random_state=SEED
-            ),
+        "RF depth=8": RandomForestClassifier(
+            max_depth=8,
+            **rf
+        )
 
-        "Logistic":
-
-            LogisticRegression(
-                max_iter=2000,
-                C=.1,
-                class_weight=w
-            ),
-
-        "KNN":
-
-            KNeighborsClassifier(
-                n_neighbors=min(11, len(a))
-            ),
-
-        "RF depth=2":
-
-            RandomForestClassifier(
-                max_depth=2,
-                **rf
-            ),
-
-        "RF depth=4":
-
-            RandomForestClassifier(
-                max_depth=4,
-                **rf
-            )
     }
 
     if XGB:
 
         models["XGBoost"] = XGBClassifier(
 
-            n_estimators=100,
+            n_estimators=150,
+            max_depth=3,
+            learning_rate=0.05,
 
-            max_depth=2,
+            min_child_weight=2,
+            subsample=0.8,
+            colsample_bytree=0.8,
 
-            learning_rate=.05,
-
-            min_child_weight=5,
-
-            gamma=.1,
-
-            subsample=.8,
-
-            colsample_bytree=.8,
-
-            reg_alpha=.1,
-
-            reg_lambda=5,
+            reg_alpha=0.1,
+            reg_lambda=3,
 
             scale_pos_weight=ratio,
-
             eval_metric="logloss",
 
             random_state=SEED,
-
             n_jobs=2
+
         )
 
     if LGB:
 
         models["LightGBM"] = LGBMClassifier(
 
-            n_estimators=100,
+            n_estimators=150,
+            max_depth=4,
+            num_leaves=15,
 
-            max_depth=3,
+            learning_rate=0.05,
+            min_child_samples=5,
 
-            num_leaves=7,
-
-            learning_rate=.05,
-
-            min_child_samples=leaf,
-
-            subsample=.8,
-
+            subsample=0.8,
             subsample_freq=1,
+            colsample_bytree=0.8,
 
-            colsample_bytree=.8,
+            reg_alpha=0.1,
+            reg_lambda=3,
 
-            reg_alpha=.1,
-
-            reg_lambda=5,
-
-            class_weight=w,
-
+            class_weight=weight,
             verbosity=-1,
 
             random_state=SEED,
-
             n_jobs=2
+
         )
 
     return models, ratio
 
 
-# ==================================================
-# 7. 분류 임계값
-# ==================================================
-
-def binary(s, threshold):
+def binary(scores, threshold):
 
     return (
-        np.asarray(s) >= threshold
+        np.asarray(scores) >= threshold
     ).astype(int)
 
 
-def best_threshold(y, s):
+# ==================================================
+# 9. 전체 5000장 LOT 단위 교차검증
+# ==================================================
 
-    if len(np.unique(y)) != 2:
+def grouped_folds(d):
 
-        return .5
+    # 전구체 및 불량 유형 분포 고려
+    strata = (
 
-    return float(
+        d["Precursor"].fillna(
+            "UNKNOWN"
+        ).astype(str)
 
-        max(
+        + "_"
 
-            GRID,
+        + d["Depo_THK_y"].astype(str)
 
-            key=lambda x: (
+        + "_"
 
-                f1_score(
-                    y,
-                    binary(s, x),
-                    zero_division=0
-                ),
+        + d["Particle_y"].astype(str)
 
-                recall_score(
-                    y,
-                    binary(s, x),
-                    zero_division=0
-                ),
+    )
 
-                -abs(x - .5)
-            )
+    if d["LOT"].nunique() < 5:
+
+        raise ValueError(
+            "5-fold 검증에 최소 5개 LOT가 필요합니다."
         )
+
+    cv = StratifiedGroupKFold(
+
+        n_splits=5,
+        shuffle=True,
+        random_state=SEED
+
+    )
+
+    folds = []
+
+    for k, (a, b) in enumerate(
+
+        cv.split(
+            d,
+            strata,
+            groups=d["LOT"]
+        ),
+
+        1
+
+    ):
+
+        folds.append(
+            (k, d.iloc[a], d.iloc[b])
+        )
+
+    return folds
+
+
+def fold_summary(d):
+
+    rows = []
+
+    for k, a, b in grouped_folds(d):
+
+        rows.append({
+
+            "Fold": k,
+
+            "학습 Wafer": len(a),
+
+            "검증 Wafer": len(b),
+
+            "검증 LOT": b["LOT"].nunique(),
+
+            "THK NG": int(
+                b["Depo_THK_y"].sum()
+            ),
+
+            "Particle NG": int(
+                b["Particle_y"].sum()
+            ),
+
+            "THK LOW": int(
+                b["THK_Label"].eq("LOW").sum()
+            ),
+
+            "THK HIGH": int(
+                b["THK_Label"].eq("HIGH").sum()
+            )
+
+        })
+
+    return pd.DataFrame(rows)
+
+
+# ==================================================
+# 10. 분류 모델 전체 데이터 평가
+# ==================================================
+
+def evaluate_cls(
+    d,
+    folds,
+    name,
+    features,
+    target,
+    importance=False
+):
+
+    ycol = target + "_y"
+
+    scores = pd.Series(
+        np.nan,
+        index=d.index,
+        dtype=float
+    )
+
+    detail = []
+    imps = []
+    weights = []
+
+    for k, a, b in folds:
+
+        models, _ = cls_models(a, target)
+
+        model = pipe(
+
+            models[name],
+            features,
+            recipe=True
+
+        )
+
+        # 해당 Fold의 4000장 학습
+        model.fit(
+
+            a[features],
+            a[ycol]
+
+        )
+
+        # 학습에 사용하지 않은 1000장 예측
+        score = model.predict_proba(
+            b[features]
+        )[:, 1]
+
+        pred = binary(
+            score,
+            THRESHOLD
+        )
+
+        # 전체 5000장 예측 결과에 저장
+        scores.loc[b.index] = score
+
+        detail.append({
+
+            "Fold": k,
+
+            "Wafer": len(b),
+
+            "실제 NG": int(
+                b[ycol].sum()
+            ),
+
+            **cls_scores(
+                b[ycol],
+                pred
+            )
+
+        })
+
+        if importance:
+
+            imp = permutation_importance(
+
+                model,
+
+                b[features],
+
+                b[ycol],
+
+                n_repeats=3,
+
+                random_state=SEED,
+
+                scoring=lambda m, X, y: f1_score(
+
+                    y,
+
+                    binary(
+                        m.predict_proba(X)[:, 1],
+                        THRESHOLD
+                    ),
+
+                    zero_division=0
+
+                )
+
+            )
+
+            imps.append(
+                imp.importances_mean
+            )
+
+            weights.append(len(b))
+
+    if scores.isna().any():
+
+        raise ValueError(
+            "OOF 분류 예측 누락"
+        )
+
+    # 전체 5000장 기준 최종 평가
+    pred = binary(
+        scores,
+        THRESHOLD
+    )
+
+    imp = None
+
+    if importance:
+
+        imp = pd.Series(
+
+            np.average(
+                imps,
+                axis=0,
+                weights=weights
+            ),
+
+            index=features
+
+        ).sort_values(
+            ascending=False
+        )
+
+    return (
+
+        cls_scores(d[ycol], pred),
+
+        scores,
+
+        pd.DataFrame(detail),
+
+        imp
+
     )
 
 
 # ==================================================
-# 8. 분류 모델 학습 및 선정
+# 11. 분류 모델 비교 및 선정
 # ==================================================
 
-def train_cls(tr, va, te, features, t):
+def train_cls(d, features, target):
 
-    ycol = t + "_y"
+    models, ratio = cls_models(
+        d,
+        target
+    )
 
-    models, ratio = cls_models(tr, t)
-
-    folds = lot_folds(tr)
+    folds = grouped_folds(d)
 
     rows = []
-    kept = {}
 
-    for order, (name, est) in enumerate(
-        models.items()
-    ):
+    for order, name in enumerate(models):
 
-        # 단일 유량 모델과 전체 공정 변수 모델 비교
+        m, _, _, _ = evaluate_cls(
 
-        cols = (
+            d,
+            folds,
+            name,
+            features,
+            target
 
-            [FLOW]
-
-            if name == "Tree (유량만)"
-
-            else features
-        )
-
-        if not all(
-            c in features for c in cols
-        ):
-
-            continue
-
-        ys = []
-        ss = []
-        ps = []
-        detail = []
-
-        for k, a, b in folds:
-
-            if a[ycol].nunique() < 2:
-
-                continue
-
-            fm, _ = cls_models(a, t)
-
-            fp = pipe(
-
-                fm[name],
-
-                cols
-
-            ).fit(
-
-                a[cols],
-
-                a[ycol]
-            )
-
-            score = fp.predict_proba(
-                b[cols]
-            )[:, 1]
-
-            # 해당 Fold보다 앞선 검증 예측만 이용
-            # 첫 Fold는 임계값 0.5 적용
-
-            threshold = best_threshold(
-                ys,
-                ss
-            )
-
-            pred = binary(
-                score,
-                threshold
-            )
-
-            m = cls_scores(
-                b[ycol],
-                pred,
-                score
-            )
-
-            detail.append({
-
-                "Fold": k,
-
-                "검증 Wafer": len(b),
-
-                "실제 NG": int(b[ycol].sum()),
-
-                "임계값": threshold,
-
-                "AP": m["AP"],
-
-                "F1": m["F1"],
-
-                "Recall": m["Recall"]
-            })
-
-            ys.extend(
-                b[ycol].tolist()
-            )
-
-            ss.extend(
-                score.tolist()
-            )
-
-            ps.extend(
-                pred.tolist()
-            )
-
-        if len(np.unique(ys)) != 2:
-
-            raise ValueError(
-                t + ": 내부 검증에 정상/불량 데이터가 모두 필요합니다."
-            )
-
-        cv = cls_scores(
-            ys,
-            ps,
-            ss
-        )
-
-        # 전체 Train 내부 검증 예측으로 최종 임계값 선정
-
-        threshold = best_threshold(
-            ys,
-            ss
-        )
-
-        fitted = pipe(
-
-            est,
-
-            cols
-
-        ).fit(
-
-            tr[cols],
-
-            tr[ycol]
-        )
-
-        vs = fitted.predict_proba(
-            va[cols]
-        )[:, 1]
-
-        vp = binary(
-            vs,
-            threshold
-        )
-
-        vm = cls_scores(
-            va[ycol],
-            vp,
-            vs
         )
 
         rows.append({
 
             "Model": name,
 
-            "CV AP": cv["AP"],
+            "Precision": m["Precision"],
 
-            "CV F1": cv["F1"],
+            "Recall": m["Recall"],
 
-            "CV Recall": cv["Recall"],
-
-            "Validation F1": vm["F1"],
+            "F1": m["F1"],
 
             "_order": order
+
         })
 
-        kept[name] = (
-
-            fitted,
-
-            cols,
-
-            threshold,
-
-            vm,
-
-            vp,
-
-            pd.DataFrame(detail)
-        )
-
-    # 시간순 CV AP 기준 모델 선정
-    # 동률이면 CV F1, Recall 순으로 선정
-
+    # F1 우선 선정
+    # 동률이면 Recall, Precision 비교
     table = pd.DataFrame(rows).sort_values(
 
         [
-            "CV AP",
-            "CV F1",
-            "CV Recall",
+            "F1",
+            "Recall",
+            "Precision",
             "_order"
         ],
 
@@ -834,51 +874,44 @@ def train_cls(tr, va, te, features, t):
 
     ).drop(
         columns="_order"
-    ).reset_index(drop=True)
-
-    # Dummy는 성능 비교용 기준
-
-    name = table[
-        table.Model != "Dummy (기준)"
-    ].iloc[0]["Model"]
-
-    model, cols, threshold, vm, vp, detail = kept[name]
-
-    # 최종 Test 평가
-
-    score = model.predict_proba(
-        te[cols]
-    )[:, 1]
-
-    pred = binary(
-        score,
-        threshold
+    ).reset_index(
+        drop=True
     )
 
-    # Validation AP 감소량 기준 변수 중요도
+    name = table.iloc[0]["Model"]
 
-    imp = permutation_importance(
+    metrics, scores, detail, imp = evaluate_cls(
 
-        model,
+        d,
 
-        va[cols],
+        folds,
 
-        va[ycol],
+        name,
 
-        n_repeats=3,
+        features,
 
-        random_state=SEED,
+        target,
 
-        scoring=lambda m, X, y:
+        importance=True
 
-            average_precision_score(
-                y,
-                m.predict_proba(X)[:, 1]
-            )
+    )
 
-            if len(np.unique(y)) == 2
+    # 최종 신규 데이터 예측용 모델
+    # 선정 모델을 전체 5000장으로 재학습
+    model = pipe(
 
-            else 0.
+        models[name],
+
+        features,
+
+        recipe=True
+
+    ).fit(
+
+        d[features],
+
+        d[target + "_y"]
+
     )
 
     return {
@@ -887,48 +920,45 @@ def train_cls(tr, va, te, features, t):
 
         "model": model,
 
-        "features": cols,
+        "features": features,
 
-        "threshold": threshold,
+        "threshold": THRESHOLD,
 
         "ratio": ratio,
 
         "table": table,
 
-        "val": vm,
+        "metrics": metrics,
 
-        "val_pred": vp,
+        "scores": scores,
 
-        "test": cls_scores(
-            te[ycol],
-            pred,
-            score
+        "pred": pd.Series(
+
+            binary(
+                scores,
+                THRESHOLD
+            ),
+
+            index=d.index
+
         ),
-
-        "pred": pred,
 
         "folds": detail,
 
-        "importance": pd.Series(
+        "importance": imp
 
-            imp.importances_mean,
-
-            index=cols
-
-        ).sort_values(ascending=False)
     }
 
 
 # ==================================================
-# 9. 회귀 모델 설정
+# 12. 회귀 모델 설정
 # ==================================================
 
 def reg_models(n):
 
     leaf = int(
-
         np.clip(
-            np.ceil(n * .003),
+            np.ceil(n * 0.003),
             5,
             30
         )
@@ -942,47 +972,45 @@ def reg_models(n):
 
         min_samples_split=2 * leaf,
 
-        max_features=.8,
+        max_features=0.8,
 
-        max_samples=.8,
+        max_samples=0.8,
 
         random_state=SEED,
 
         n_jobs=2
+
     )
 
     models = {
 
-        "Linear":
-            LinearRegression(),
+        "Linear": LinearRegression(),
 
-        "Ridge":
-            Ridge(alpha=10),
+        "Ridge": Ridge(
+            alpha=10
+        ),
 
-        "Lasso":
-            Lasso(
-                alpha=1,
-                max_iter=5000
-            ),
+        "Lasso": Lasso(
+            alpha=1,
+            max_iter=5000
+        ),
 
-        "ElasticNet":
-            ElasticNet(
-                alpha=1,
-                l1_ratio=.5,
-                max_iter=5000
-            ),
+        "ElasticNet": ElasticNet(
+            alpha=1,
+            l1_ratio=0.5,
+            max_iter=5000
+        ),
 
-        "RF depth=4":
-            RandomForestRegressor(
-                max_depth=4,
-                **rf
-            ),
+        "RF depth=4": RandomForestRegressor(
+            max_depth=4,
+            **rf
+        ),
 
-        "RF depth=8":
-            RandomForestRegressor(
-                max_depth=8,
-                **rf
-            )
+        "RF depth=8": RandomForestRegressor(
+            max_depth=8,
+            **rf
+        )
+
     }
 
     if XGB:
@@ -993,21 +1021,22 @@ def reg_models(n):
 
             max_depth=3,
 
-            learning_rate=.05,
+            learning_rate=0.05,
 
             min_child_weight=5,
 
-            subsample=.8,
+            subsample=0.8,
 
-            colsample_bytree=.8,
+            colsample_bytree=0.8,
 
-            reg_alpha=.1,
+            reg_alpha=0.1,
 
             reg_lambda=5,
 
             random_state=SEED,
 
             n_jobs=2
+
         )
 
     if LGB:
@@ -1020,17 +1049,17 @@ def reg_models(n):
 
             num_leaves=15,
 
-            learning_rate=.05,
+            learning_rate=0.05,
 
             min_child_samples=leaf,
 
-            subsample=.8,
+            subsample=0.8,
 
             subsample_freq=1,
 
-            colsample_bytree=.8,
+            colsample_bytree=0.8,
 
-            reg_alpha=.1,
+            reg_alpha=0.1,
 
             reg_lambda=5,
 
@@ -1039,170 +1068,245 @@ def reg_models(n):
             random_state=SEED,
 
             n_jobs=2
+
         )
 
     return models
 
 
 # ==================================================
-# 10. 회귀 모델 학습 및 선정
+# 13. 회귀 모델 전체 데이터 평가
 # ==================================================
 
-def train_reg(tr, va, te, features, t):
+def evaluate_reg(
+    d,
+    folds,
+    name,
+    features,
+    target,
+    importance=False
+):
 
-    folds = lot_folds(tr)
+    preds = pd.Series(
 
-    rows = []
-    kept = {}
+        np.nan,
 
-    for order, (name, est) in enumerate(
-        reg_models(len(tr)).items()
-    ):
+        index=d.index,
+
+        dtype=float
+
+    )
+
+    detail = []
+    imps = []
+    weights = []
+
+    for k, a, b in folds:
 
         model = pipe(
 
-            est,
+            reg_models(len(a))[name],
 
-            features
+            features,
+
+            recipe=True
 
         ).fit(
 
-            tr[features],
+            a[features],
 
-            tr[t]
+            a[target]
+
         )
 
-        vp = reg_predict(
+        p = reg_predict(
 
             model,
 
-            va[features],
+            b[features],
 
-            t
+            target
+
         )
 
-        vm = reg_scores(
-            va[t],
-            vp
-        )
+        preds.loc[b.index] = p
 
-        ys = []
-        ps = []
-        detail = []
+        detail.append({
 
-        for k, a, b in folds:
+            "Fold": k,
 
-            fm = pipe(
-
-                reg_models(len(a))[name],
-
-                features
-
-            ).fit(
-
-                a[features],
-
-                a[t]
+            **reg_scores(
+                b[target],
+                p
             )
 
-            p = reg_predict(
+        })
 
-                fm,
+        if importance:
+
+            imp = permutation_importance(
+
+                model,
 
                 b[features],
 
-                t
+                b[target],
+
+                n_repeats=3,
+
+                random_state=SEED,
+
+                scoring=lambda m, X, y:
+
+                    -mean_absolute_error(
+
+                        y,
+
+                        reg_predict(
+                            m,
+                            X,
+                            target
+                        )
+
+                    )
+
             )
 
-            ys.extend(
-                b[t].tolist()
+            imps.append(
+                imp.importances_mean
             )
 
-            ps.extend(
-                p.tolist()
-            )
+            weights.append(len(b))
 
-            detail.append({
+    if preds.isna().any():
 
-                "Fold": k,
+        raise ValueError(
+            "OOF 회귀 예측 누락"
+        )
 
-                **reg_scores(b[t], p)
-            })
+    imp = None
 
-        cv = reg_scores(
-            ys,
-            ps
+    if importance:
+
+        imp = pd.Series(
+
+            np.average(
+                imps,
+                axis=0,
+                weights=weights
+            ),
+
+            index=features
+
+        ).sort_values(
+            ascending=False
+        )
+
+    return (
+
+        reg_scores(
+            d[target],
+            preds
+        ),
+
+        preds,
+
+        pd.DataFrame(detail),
+
+        imp
+
+    )
+
+
+# ==================================================
+# 14. 회귀 모델 비교 및 선정
+# ==================================================
+
+def train_reg(d, features, target):
+
+    folds = grouped_folds(d)
+
+    models = reg_models(len(d))
+
+    rows = []
+
+    for order, name in enumerate(models):
+
+        cv, _, _, _ = evaluate_reg(
+
+            d,
+
+            folds,
+
+            name,
+
+            features,
+
+            target
+
         )
 
         rows.append({
 
             "Model": name,
 
-            "CV RMSE": cv["RMSE"],
-
-            "Validation MAE": vm["MAE"],
-
-            "Validation RMSE": vm["RMSE"],
-
-            "Validation R2": vm["R2"],
+            **cv,
 
             "_order": order
+
         })
 
-        kept[name] = (
+    # RMSE가 가장 낮은 모델 선정
+    table = pd.DataFrame(
+        rows
+    ).sort_values(
 
-            model,
-
-            vm,
-
-            pd.DataFrame(detail)
-        )
-
-    # 시간순 교차검증 RMSE가 가장 작은 모델 선정
-
-    table = pd.DataFrame(rows).sort_values(
-
-        ["CV RMSE", "_order"]
+        ["RMSE", "_order"]
 
     ).drop(
 
         columns="_order"
 
-    ).reset_index(drop=True)
+    ).reset_index(
+
+        drop=True
+
+    )
 
     name = table.iloc[0]["Model"]
 
-    model, vm, detail = kept[name]
+    metrics, pred, detail, imp = evaluate_reg(
 
-    pred = reg_predict(
+        d,
 
-        model,
+        folds,
 
-        te[features],
+        name,
 
-        t
+        features,
+
+        target,
+
+        importance=True
+
     )
 
-    imp = permutation_importance(
+    # 신규 데이터 VM 예측용
+    # 전체 5000장 재학습
+    model = pipe(
 
-        model,
+        models[name],
 
-        va[features],
+        features,
 
-        va[t],
+        recipe=True
 
-        n_repeats=3,
+    ).fit(
 
-        random_state=SEED,
+        d[features],
 
-        scoring=lambda m, X, y:
+        d[target]
 
-            -mean_absolute_error(
-
-                y,
-
-                reg_predict(m, X, t)
-            )
     )
 
     return {
@@ -1215,57 +1319,48 @@ def train_reg(tr, va, te, features, t):
 
         "table": table,
 
-        "val": vm,
-
-        "test": reg_scores(
-            te[t],
-            pred
-        ),
+        "metrics": metrics,
 
         "pred": pred,
 
         "folds": detail,
 
-        "importance": pd.Series(
+        "importance": imp
 
-            imp.importances_mean,
-
-            index=features
-
-        ).sort_values(ascending=False)
     }
 
 
 # ==================================================
-# 11. Cpk / Ppk 계산
+# 15. SPEC 및 Cpk 계산
 # ==================================================
 
-def spec_table(tr, specs):
+def spec_table(d, specs):
 
-    return pd.DataFrame([
+    rows = []
 
-        {
+    for c in NUM + TARGETS:
+
+        rows.append({
 
             "Feature": c,
 
-            "Train mean":
-                tr[c].mean(),
+            "Mean": d[c].mean(),
 
             "3σ LCL":
-                tr[c].mean() - 3 * tr[c].std(),
+                d[c].mean() - 3 * d[c].std(),
 
             "3σ UCL":
-                tr[c].mean() + 3 * tr[c].std(),
+                d[c].mean() + 3 * d[c].std(),
 
             "LSL":
                 specs.get(c, (None, None))[0],
 
             "USL":
                 specs.get(c, (None, None))[1]
-        }
 
-        for c in NUM + TARGETS
-    ])
+        })
+
+    return pd.DataFrame(rows)
 
 
 def calc_cpk(d, edited):
@@ -1275,6 +1370,7 @@ def calc_cpk(d, edited):
     for r in edited.to_dict("records"):
 
         c = r["Feature"]
+
         lo = r["LSL"]
         hi = r["USL"]
 
@@ -1290,47 +1386,43 @@ def calc_cpk(d, edited):
             g["count"] - 1
         ).sum()
 
-        within = (
+        if dof > 0:
 
-            np.sqrt(
+            within = np.sqrt(
 
                 (
                     (g["count"] - 1)
                     * g["var"]
                 ).sum() / dof
+
             )
 
-            if dof > 0
+        else:
 
-            else np.nan
-        )
+            within = np.nan
 
         overall = x.std()
 
-        distances = (
+        distances = []
 
-            [x.mean() - lo]
+        if pd.notna(lo):
 
-            if pd.notna(lo)
+            distances.append(
+                x.mean() - lo
+            )
 
-            else []
+        if pd.notna(hi):
 
-        ) + (
-
-            [hi - x.mean()]
-
-            if pd.notna(hi)
-
-            else []
-        )
+            distances.append(
+                hi - x.mean()
+            )
 
         valid = not (
 
             pd.notna(lo)
-
             and pd.notna(hi)
-
             and lo >= hi
+
         )
 
         dist = (
@@ -1340,6 +1432,7 @@ def calc_cpk(d, edited):
             if distances and valid
 
             else np.nan
+
         )
 
         rows.append({
@@ -1353,31 +1446,27 @@ def calc_cpk(d, edited):
             "Overall σ": overall,
 
             "Cpk":
-
                 dist / (3 * within)
-
-                if within > 0
-
-                else np.nan,
+                if within > 0 else np.nan,
 
             "Ppk":
-
                 dist / (3 * overall)
+                if overall > 0 else np.nan
 
-                if overall > 0
-
-                else np.nan
         })
 
     return pd.DataFrame(rows)
 
 
 # ==================================================
-# 12. 통합 VM / FDC 예측
+# 16. 신규 데이터 Target 예측
 # ==================================================
 
 def predict_all(
-    X, specs, classifiers, regressors
+    X,
+    specs,
+    classifiers,
+    regressors
 ):
 
     result = pd.DataFrame(
@@ -1402,6 +1491,7 @@ def predict_all(
             X[r["features"]],
 
             t
+
         )
 
         result[t + "_score"] = score
@@ -1411,6 +1501,7 @@ def predict_all(
             score,
 
             c["threshold"]
+
         )
 
         result[t + "_VM"] = p
@@ -1420,7 +1511,74 @@ def predict_all(
             p,
 
             specs[t]
+
         )
+
+    return final_judgment(result)
+
+
+# ==================================================
+# 17. 전체 5000장 OOF 예측값
+# ==================================================
+
+def predict_oof(
+    d,
+    specs,
+    classifiers,
+    regressors
+):
+
+    result = pd.DataFrame(
+        index=d.index
+    )
+
+    for t in TARGETS:
+
+        c = classifiers[t]
+        r = regressors[t]
+
+        score = c["scores"].reindex(
+            d.index
+        )
+
+        p = r["pred"].reindex(
+            d.index
+        )
+
+        if score.isna().any() or p.isna().any():
+
+            raise ValueError(
+                "OOF 예측값이 데이터와 일치하지 않습니다."
+            )
+
+        result[t + "_score"] = score
+
+        result[t + "_Class"] = binary(
+
+            score,
+
+            c["threshold"]
+
+        )
+
+        result[t + "_VM"] = p
+
+        result[t + "_VM_NG"] = is_ng(
+
+            p,
+
+            specs[t]
+
+        )
+
+    return final_judgment(result)
+
+
+# ==================================================
+# 18. FDC 통합 판정
+# ==================================================
+
+def final_judgment(result):
 
     flags = [
 
@@ -1432,10 +1590,10 @@ def predict_all(
             "_Class",
             "_VM_NG"
         ]
+
     ]
 
-    # 분류 불량 또는 회귀 SPEC 이탈 발생 시 HOLD
-
+    # 분류 NG 또는 회귀 SPEC 이탈 시 HOLD
     result["Interlock"] = np.where(
 
         result[flags].max(axis=1) > 0,
@@ -1443,9 +1601,8 @@ def predict_all(
         "HOLD",
 
         "PASS"
-    )
 
-    # HOLD 상세 원인 기록
+    )
 
     def reason(row):
 
@@ -1469,9 +1626,8 @@ def predict_all(
 
             " / ".join(why)
 
-            if why
+            if why else "-"
 
-            else "-"
         )
 
     result["Reason"] = result.apply(
@@ -1479,59 +1635,65 @@ def predict_all(
         reason,
 
         axis=1
+
     )
 
     return result
 
 
 # ==================================================
-# 13. FDC Sensor Monitoring
+# 19. Sensor Monitoring
 # ==================================================
 
-def sensor_limits(tr, monitor):
+def sensor_limits(d, monitor):
 
     return {
 
         c: (
 
-            tr[c].mean() - 3 * tr[c].std(),
+            d[c].mean() - 3 * d[c].std(),
 
-            tr[c].mean() + 3 * tr[c].std()
+            d[c].mean() + 3 * d[c].std()
+
         )
 
         for c in monitor
+
     }
 
 
 def sensor_status(row, limits):
 
-    return pd.DataFrame([
+    rows = []
 
-        {
+    for c, (lo, hi) in limits.items():
+
+        value = row[c]
+
+        if pd.isna(value):
+
+            status = "MISSING"
+
+        elif value < lo or value > hi:
+
+            status = "CHECK"
+
+        else:
+
+            status = "NORMAL"
+
+        rows.append({
 
             "Sensor": c,
 
-            "Value": row[c],
+            "Value": value,
 
             "LCL": lo,
 
             "UCL": hi,
 
-            "Status":
+            "Status": status
 
-                "MISSING"
+        })
 
-                if pd.isna(row[c])
-
-                else (
-
-                    "CHECK"
-
-                    if row[c] < lo or row[c] > hi
-
-                    else "NORMAL"
-                )
-        }
-
-        for c, (lo, hi) in limits.items()
-    ])
+    return pd.DataFrame(rows)
